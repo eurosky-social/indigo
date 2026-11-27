@@ -61,6 +61,8 @@ func (idx *Indexer) RunIndexer(ctx context.Context) error {
 		go idx.discoverRepos()
 	}
 
+	idx.startIdentityUpdaters(ctx, identityUpdateWorkers)
+
 	d := websocket.DefaultDialer
 	u, err := url.Parse(idx.relayhost)
 	if err != nil {
@@ -115,28 +117,7 @@ func (idx *Indexer) RunIndexer(ctx context.Context) error {
 			return nil
 
 		},
-		// TODO: process RepoIdentity
-		RepoIdentity: func(evt *comatproto.SyncSubscribeRepos_Identity) error {
-			ctx := context.Background()
-			ctx, span := tracer.Start(ctx, "RepoIdentity")
-			defer span.End()
-
-			did, err := syntax.ParseDID(evt.Did)
-			if err != nil {
-				idx.logger.Error("bad DID in RepoIdentity event", "did", evt.Did, "seq", evt.Seq, "err", err)
-				return nil
-			}
-			ident, err := idx.dir.LookupDID(ctx, did)
-			if err != nil {
-				idx.logger.Error("failed identity resolution in RepoIdentity event", "did", evt.Did, "seq", evt.Seq, "err", err)
-				return nil
-			}
-			if err := idx.updateUserHandle(ctx, did, ident.Handle.String()); err != nil {
-				// TODO: handle this case (instead of return nil)
-				idx.logger.Error("failed to update user handle", "did", evt.Did, "handle", ident.Handle, "seq", evt.Seq, "err", err)
-			}
-			return nil
-		},
+		RepoIdentity: idx.handleIdentityEvent,
 	}
 
 	return events.HandleRepoStream(

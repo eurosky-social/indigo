@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -47,6 +48,7 @@ type Indexer struct {
 	profileQueue  chan *ProfileIndexJob
 	postQueue     chan *PostIndexJob
 	pagerankQueue chan *PagerankIndexJob
+	identityQueue *identityQueue
 }
 
 type IndexerConfig struct {
@@ -118,6 +120,7 @@ func NewIndexer(db *gorm.DB, escli *es.Client, dir identity.Directory, config In
 		profileQueue:  make(chan *ProfileIndexJob, 1000),
 		postQueue:     make(chan *PostIndexJob, 1000),
 		pagerankQueue: make(chan *PagerankIndexJob, 1000),
+		identityQueue: newIdentityQueue(identityQueueCapacity),
 	}
 
 	bfstore := backfill.NewGormstore(db)
@@ -571,12 +574,14 @@ func (idx *Indexer) indexPageranks(ctx context.Context, pageranks []*PagerankInd
 	return nil
 }
 
-func (idx *Indexer) updateUserHandle(ctx context.Context, did syntax.DID, handle string) error {
+// updateUserHandle sets the account's handle in its profile document to what
+// a fresh identity lookup returns.
+func (idx *Indexer) updateUserHandle(ctx context.Context, did syntax.DID) error {
 	ctx, span := tracer.Start(ctx, "updateUserHandle")
 	defer span.End()
-	span.SetAttributes(attribute.String("repo", did.String()), attribute.String("event.handle", handle))
+	span.SetAttributes(attribute.String("repo", did.String()))
 
-	log := idx.logger.With("repo", did.String(), "op", "updateUserHandle", "handle_from_event", handle)
+	log := idx.logger.With("repo", did.String(), "op", "updateUserHandle")
 
 	err := idx.dir.Purge(ctx, did.AtIdentifier())
 	if err != nil {
@@ -633,6 +638,11 @@ func (idx *Indexer) updateUserHandle(ctx context.Context, did syntax.DID, handle
 	if err != nil {
 		log.Warn("failed to read indexing response", "err", err)
 		return fmt.Errorf("failed to read indexing response: %w", err)
+	}
+	if res.StatusCode == http.StatusNotFound && bytes.Contains(body, []byte("document_missing_exception")) {
+		// The account's profile was never indexed, so there's no handle to update.
+		log.Debug("no profile document to update")
+		return nil
 	}
 	if res.IsError() {
 		log.Warn("opensearch indexing error", "status_code", res.StatusCode, "response", res, "body", string(body))

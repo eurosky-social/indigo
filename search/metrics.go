@@ -52,6 +52,21 @@ var profilesDeleted = promauto.NewCounter(prometheus.CounterOpts{
 	Help: "Number of profiles deleted",
 })
 
+var identityEvents = promauto.NewCounterVec(prometheus.CounterOpts{
+	Name: "search_identity_events",
+	Help: "Identity events received, by what happened to them: queued for a handle refresh, coalesced with a refresh already waiting, dropped because the queue was full, or invalid",
+}, []string{"result"})
+
+var identityQueueLength = promauto.NewGauge(prometheus.GaugeOpts{
+	Name: "search_identity_queue_length",
+	Help: "Accounts waiting for a handle refresh after an identity event",
+})
+
+var identityUpdatesFailed = promauto.NewCounter(prometheus.CounterOpts{
+	Name: "search_identity_updates_failed",
+	Help: "Handle refreshes that failed (lookup or OpenSearch error)",
+})
+
 var currentSeq = promauto.NewGauge(prometheus.GaugeOpts{
 	Name: "search_current_seq",
 	Help: "Current sequence number",
