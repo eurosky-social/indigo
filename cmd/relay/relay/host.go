@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/bluesky-social/indigo/atproto/syntax"
@@ -153,25 +154,55 @@ func (r *Relay) UnthrottleHostAccounts(ctx context.Context, host *models.Host) (
 	return count, nil
 }
 
-// Persists all the host cursors in a single database transaction. Also updates status to "active" for hosts which have a positive cursor.
+// cursorPersistChunk caps the hosts in one statement: each host takes three bind
+// parameters, and SQLite allows 32,766 per statement (Postgres 65,535).
+const cursorPersistChunk = 1000
+
+// Persists all the host cursors. Also updates status to "active" for hosts which have a positive cursor.
+//
+// Every chunk of hosts costs two statements, and none of them run inside a transaction.
+// The database can be a network round trip away: one statement per host, in a single
+// transaction, took tens of seconds for a few thousand hosts and held a lock on every host
+// row it had touched until the commit. New accounts increment those same rows
+// (CreateAccountHost), so their transactions queued behind it, used up the connection
+// pool, and stalled all ingest until the commit.
 //
 // Note that in some situations this may have partial success.
 func (r *Relay) PersistHostCursors(ctx context.Context, cursors *[]HostCursor) error {
-	tx := r.db.WithContext(ctx).Begin()
+	batch := make([]HostCursor, 0, len(*cursors))
 	for _, cur := range *cursors {
-		if cur.LastSeq <= 0 {
-			continue
-		}
-		// always update the last_seq
-		if err := tx.WithContext(ctx).Model(models.Host{}).Where("id = ?", cur.HostID).UpdateColumn("last_seq", cur.LastSeq).Error; err != nil {
-			r.Logger.Error("failed to persist host cursor", "hostID", cur.HostID, "lastSeq", cur.LastSeq)
-		}
-		// only update the host status to "active" if it was previously non-idle (but not banned; to avoid a race conditions)
-		if err := tx.WithContext(ctx).Model(models.Host{}).Where("id = ?", cur.HostID).Where("status IN (?)", []string{"idle", "offline"}).UpdateColumn("status", models.HostStatusActive).Error; err != nil {
-			r.Logger.Error("failed to persist host status", "hostID", cur.HostID)
+		if cur.LastSeq > 0 {
+			batch = append(batch, cur)
 		}
 	}
-	return tx.WithContext(ctx).Commit().Error
+
+	var errs []error
+	for chunk := range slices.Chunk(batch, cursorPersistChunk) {
+		ids := make([]uint64, len(chunk))
+		args := make([]any, 0, 2*len(chunk)+1)
+		var stmt strings.Builder
+		stmt.WriteString("UPDATE host SET last_seq = CASE id")
+		for i, cur := range chunk {
+			ids[i] = cur.HostID
+			// the cast gives the parameter a type: Postgres would infer text for a CASE result
+			stmt.WriteString(" WHEN ? THEN CAST(? AS BIGINT)")
+			args = append(args, cur.HostID, cur.LastSeq)
+		}
+		stmt.WriteString(" ELSE last_seq END WHERE id IN ?")
+		args = append(args, ids)
+
+		// always update the last_seq
+		if err := r.db.WithContext(ctx).Exec(stmt.String(), args...).Error; err != nil {
+			r.Logger.Error("failed to persist host cursors", "hosts", len(chunk), "err", err)
+			errs = append(errs, fmt.Errorf("persisting cursors of %d hosts: %w", len(chunk), err))
+		}
+		// only update the host status to "active" if it was previously non-idle (but not banned; to avoid a race conditions)
+		if err := r.db.WithContext(ctx).Model(models.Host{}).Where("id IN ?", ids).Where("status IN (?)", []string{"idle", "offline"}).UpdateColumn("status", models.HostStatusActive).Error; err != nil {
+			r.Logger.Error("failed to persist host statuses", "hosts", len(chunk), "err", err)
+			errs = append(errs, fmt.Errorf("marking %d hosts active: %w", len(chunk), err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // parses, normalizes, and validates a raw URL (HTTP or WebSocket) in to a hostname for subscriptions
